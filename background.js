@@ -10,6 +10,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         messageToSend = { type: "GET_REAL_POLLS" };
     }
 
+    if (request.type === "READ_REAL_ODDS") {
+        messageToSend = { type: "GET_REAL_ODDS" };
+    }
+
     if (request.type === "READ_FD_TAB") {
         messageToSend = { type: "GET_FD_TEXT" };
     }
