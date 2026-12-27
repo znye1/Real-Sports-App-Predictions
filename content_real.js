@@ -93,6 +93,26 @@ function extractText() {
     return [result, ufc, mTabs];
 }
 
+function extractGameLinesText() {
+    const gameLines = Array.from(document.querySelectorAll("div.r-1qsk4np"))
+        .find((div) => div.innerText.trim() === "Game Lines");
+    const sibling = gameLines?.nextElementSibling;
+
+    if (sibling?.tagName !== "DIV") return [];
+
+    const isOdds = (text) => /^[+\-\u2212]\d+(?:\.\d+)?$/.test(text);
+    return Array.from(sibling.querySelectorAll('div[tabindex="0"]'))
+        .flatMap((outcome) => {
+            const values = Array.from(outcome.querySelectorAll('div[dir="auto"]'))
+                .map((element) => element.innerText.trim())
+                .filter(Boolean);
+            const odds = values.find(isOdds);
+            const label = values.find((value) => !isOdds(value));
+
+            return odds && label ? [{ label, odds }] : [];
+        });
+}
+
 function isStrictNumberString(str) {
     return /^-?\d+(\.\d+)?$/.test(str);
 }
@@ -112,68 +132,67 @@ function extractTeamName() {
 }
 
 function extractPolls() {
-    const rDivs = document.querySelectorAll("div.r-1jnzvcq")[document.querySelectorAll("div.r-1jnzvcq").length - 1];
+    const containers = Array.from(document.querySelectorAll("div.r-1jnzvcq")).reverse();
 
-    if (!rDivs) {
-        return [];
-    }
+    for (const container of containers) {
+        const rList = container.children[0]?.children[0];
+        if (!rList) continue;
 
-    const pollList = [];
-    const rList = rDivs.children[0].children[0];
+        const pollList = [];
+        const pollCards = Array.from(rList.children).sort((a, b) => {
+            const aTop = a.firstElementChild?.getBoundingClientRect().top ?? 0;
+            const bTop = b.firstElementChild?.getBoundingClientRect().top ?? 0;
+            return aTop - bTop;
+        });
+        for (const child of pollCards) {
+            const pollCard = child.firstElementChild;
+            const pollName = pollCard?.querySelector("div[dir='auto'] span")?.innerText?.trim();
+            const choicesContainer = pollCard?.querySelector("div.r-knv0ih");
+            const pollStatusTexts = Array.from(pollCard?.querySelector("div.r-1h8ys4a")?.querySelectorAll("div[dir='auto']") || [])
+                .map((element) => element.innerText.trim())
+                .filter((text) => /^(closed|open|closes in|ends in)\b/i.test(text) || /^live$/i.test(text));
+            const pollStatus = pollStatusTexts[0] || (/^live\b/i.test(pollName || "") ? "Live" : "Open");
 
-    for (const child of rList.childNodes) {
-        const wrapper = child.firstChild;
-        const pollType = wrapper?.children?.[0].children[1].innerText.trim();
-        const pollData = wrapper?.children?.[1]?.firstChild;
+            if (!pollName || !choicesContainer || /\bclosed\b/i.test(pollStatus)) continue;
 
-        const pollName = pollData.children[0].firstChild.innerText.trim();
-        const pollChoices = pollData.children[1].firstChild;
-        const pollStatus = pollData.children[1].children[1].children[1].innerText.trim();
-        if (pollStatus === "Closed") {
-            continue;
-        }
+            const choices = [];
+            const chosen = [];
+            const bets = [];
+            let choiceElements = Array.from(choicesContainer.querySelectorAll('div[aria-disabled="true"][tabindex="-1"]'));
+            if (!choiceElements.length) {
+                choiceElements = Array.from(choicesContainer.querySelectorAll('div[tabindex="0"]'))
+                    .filter((choice) => choice.innerText.trim() !== "View results");
+            }
 
-        const choices = [];
-        const chosen = [];
-        const bets = [];
-        for (const choice of pollChoices.childNodes) {
-            const playerPollTypes = ["Pick a player", "Anytime play", "Anytime goal scorer", "Anytime shot on goal", "Anytime TD"];
-            let choiceText;
-            if (playerPollTypes.includes(pollType)) {
-                choiceText = choice.firstChild.firstChild.innerText.trim();
+            for (const choice of choiceElements) {
+                const rawChoiceText = choice.querySelector("div[dir='auto']")?.innerText?.replace(/\s+/g, " ").trim();
+                if (!rawChoiceText) continue;
 
-                if (choiceText === "Select a player...") {
-                    chosen.push(false);
-                    bets.push(-1);
-                } else {
-                    chosen.push(true);
-                    bets.push("");
-                }
-            } else {
-                choiceText = choice.firstChild.children[1].firstChild.innerText.trim();
+                const odd = rawChoiceText.match(/[+\-\u2212]\s?\d+(?:\.\d+)?$/);
+                const choiceText = odd
+                    ? rawChoiceText.slice(0, odd.index).trim()
+                    : rawChoiceText;
+                choices.push(choiceText);
 
                 if (choice.style.backgroundColor) {
                     chosen.push(true);
-                    if (choice.children.length < 2) {
-                        bets.push(0);
-                    } else {
-                        const bet = choice.children[1].firstChild.children[1].innerText.trim();
-                        bets.push(bet);
-                    }
+                    const bet = choice.children[1]?.firstElementChild?.children[1]?.innerText?.trim();
+                    bets.push(bet || 0);
                 } else {
                     chosen.push(false);
                     bets.push(-1);
                 }
             }
-            
-            choices.push(choiceText);
+
+            if (choices.length) {
+                pollList.push([pollName, choices, chosen, bets, pollStatus]);
+            }
         }
 
-        pollList.push([pollName, choices, chosen, bets, pollStatus]);
+        if (pollList.length) return pollList;
     }
-    console.log(pollList);
 
-    return pollList;
+    return [];
 }
 
 function extractDOTD() {
@@ -206,19 +225,27 @@ function extractDOTD() {
 
 // Start observing DOM changes for live updates
 function startObserving() {
-    if (observer) return; // Avoid multiple observers
+    observer?.disconnect();
+    observer = null;
     let lastSerialized = "";
+    let lastGameLinesText = "";
 
     const sendUpdate = () => {
         const [text, ufc, mTabs] = extractText();
 
         const teamName = extractTeamName();
         const pollList = extractPolls();
+        const gameLinesOdds = extractGameLinesText();
         const serialized = JSON.stringify({ text, teamName, pollList, mTabs });
         if (serialized !== lastSerialized) {
             lastSerialized = serialized;
             chrome.runtime.sendMessage({ type: "POLL_UPDATE", text: pollList});
             chrome.runtime.sendMessage({ type: "TEXT_UPDATE_REAL", text: text, teamName: teamName, ufc: ufc, mTabs: mTabs });
+        }
+        const serializedGameLinesOdds = JSON.stringify(gameLinesOdds);
+        if (serializedGameLinesOdds !== lastGameLinesText) {
+            lastGameLinesText = serializedGameLinesOdds;
+            chrome.runtime.sendMessage({ type: "REAL_PAGE_ODDS_UPDATE", text: gameLinesOdds });
         }
     };
 
@@ -245,6 +272,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     } else if (request.type === "GET_REAL_POLLS") {
         const pollList = extractPolls();
         sendResponse({ text: pollList });
+    } else if (request.type === "GET_REAL_ODDS") {
+        sendResponse({ text: extractGameLinesText() });
     } else if (request.type === "GET_REAL_DOTD") {
         const [teamNames, teamOdds, teamChosen] = extractDOTD();
         sendResponse({ text: [teamNames, teamOdds, teamChosen] });
