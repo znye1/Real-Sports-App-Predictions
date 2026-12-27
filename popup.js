@@ -130,23 +130,25 @@ chrome.storage.local.get("dotdTableRows", ({ dotdTableRows }) => {
 
 const pregame = document.getElementById("pregame");
 const bankrollInput = document.getElementById("bankroll");
-const switchWrapper = document.querySelector(".switch-wrapper");
-const manualSwitch = document.getElementById("manual-switch");
-const leftLabel = document.querySelector(".switch-label.left");
-const rightLabel = document.querySelector(".switch-label.right");
+const oddsSourceSelect = document.getElementById("odds-source");
+const oddsSourceHeaders = document.querySelectorAll(".odds-source-header");
 
 // ================== STATE ==================
 let realTextState = ["", "", "", "", "", ""];
 let fdTextState   = ["", "", "", "", "", ""];
+let realPageOdds = [];
 let realTeamNames = ["", ""];   
 let lastValidTeams = ["", ""];
 let realPollState = [];
 let ufc = false
 let mTabs = [];
-let manualMode = false;
+let oddsSource = "fd-page";
+let oddsSourceInitialized = false;
 let realReady = false;
 let fdReady = false;
 let pollsReady = false;
+let realRefreshInProgress = false;
+const realRefreshErrors = {};
 
 // ================== STORAGE ==================
 chrome.storage.local.get("lastView", ({ lastView }) => {
@@ -196,14 +198,6 @@ chrome.storage.local.get(["three-way"], (res) => {
     }
 });
 
-chrome.storage.local.get(["manualMode"], (res) => {
-    manualMode = !!res.manualMode;
-    manualSwitch.checked = manualMode;
-    updateSwitchLabels();
-    toggleManualInputs(manualMode);
-    updatePopup();
-});
-
 tabs.forEach(tab => {
     tab.addEventListener("click", () => {
         if (tab.dataset.view) {
@@ -218,6 +212,15 @@ pollcard.addEventListener("click", (e) => {
 
     const i = parseInt(pollEl.id);
     const data = realPollState[i];
+    if (!data) return;
+
+    if (data[1].some((option) => /^select a player\b/i.test(option.trim()))) {
+        switchView("ev-calculator");
+        switchMode("more");
+        more_calculator.value = "psp2";
+        switchCalculator("psp2");
+        return;
+    }
 
     if (data[1].length === 2) {
         chrome.storage.local.get(["two-way"], (res) => {
@@ -408,22 +411,19 @@ more_calculator.addEventListener("input", () => {
     updatePopup();
 });
 
-manualSwitch.addEventListener("change", () => {
-    manualMode = manualSwitch.checked;
-
-    // Save switch mode
-    chrome.storage.local.set({ manualMode: manualMode });
-    updateSwitchLabels();
-    toggleManualInputs(manualMode);
-    updatePopup();
+oddsSourceSelect.addEventListener("change", () => {
+    oddsSource = oddsSourceSelect.value;
+    oddsSourceInitialized = true;
+    chrome.storage.local.set({ oddsSource });
+    updateOddsSourceHeaders();
+    loadOddsSource();
 });
 
 dotd_calculate_btn.addEventListener("click", async () => {
     dotd_warning.innerText = "";
     dotd_table_body.innerHTML = "";
     
-    let rTabs = await chrome.tabs.query({ url: "*://*.realsports.io/*" });
-    if (!rTabs?.length) rTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
+    let rTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
     if (rTabs.length) {
         chrome.runtime.sendMessage(
             { type: "READ_REAL_DOTD", tabId: rTabs[0].id },
@@ -574,44 +574,13 @@ function switchCalculator(targetId, save = true) {
     }
 }
 
-function updateSwitchLabels() {
-    if (manualSwitch.checked) {
-        leftLabel.style.color = "var(--muted)";
-        rightLabel.style.color = "var(--accent)";
-    } else {
-        leftLabel.style.color = "var(--accent)";
-        rightLabel.style.color = "var(--muted)";
-    }
-}
-
-function toggleManualInputs(isManual) {
-    const cells = [
-        output1, odds1, ev1, fair1, stake1,
-        output2, odds2, ev2, fair2, stake2
-    ];
-
-    cells.forEach(td => {
-        // Get current value (span or plain text)
-        let val = td.querySelector(".value")?.innerText || td.innerText || "";
-
-        if (isManual) {
-            const input = document.createElement("input");
-            input.type = "text";
-            input.value = val;
-            input.classList.add("manual-input");
-            td.innerHTML = "";
-            td.appendChild(input);
-        } else {
-            td.innerHTML = `<span class="value">-</span>`;
-        }
-    });
-}
-
 function normalizeTeamName(raw, teamName) {
     return TEAM_MAP[raw]?.[teamName] ?? null;
 }
 
 function sendTeamsToFanDuel() {
+    if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
+
     if (realTeamNames[0] && realTeamNames[1]) {
         lastValidTeams = [...realTeamNames];
     };
@@ -909,6 +878,16 @@ function animateValue(el, className = "update") {
     }, 300);
 }
 
+function setAnimatedText(el, value) {
+    const text = value ?? "";
+    if (el.textContent === text) return;
+
+    const span = document.createElement("span");
+    span.className = "live-text-update";
+    span.textContent = text;
+    el.replaceChildren(span);
+}
+
 function animateStake(stakeEl) {
     const span = stakeEl.querySelector(".stake-animate");
     if (!span) return;
@@ -952,14 +931,88 @@ function calculateZeroKarmaEV(pFair, pReal, payout) {
     return ev.toFixed(2);
 }
 
-// ================== RENDER ==================
-function updatePopup() {
-    if (manualSwitch.checked) {
-        updatePolls();
-        updateEVCalculator();
-        return;
+function updateOddsSourceHeaders() {
+    const label = oddsSource === "real-page" ? "Real" : "FD";
+    oddsSourceHeaders.forEach((header) => {
+        header.innerText = label;
+    });
+}
+
+function normalizeTeamForOdds(team) {
+    const normalized = team.trim().toLowerCase();
+    for (const [abbreviation, aliases] of Object.entries(TEAM_MAP)) {
+        const names = [abbreviation, ...Object.keys(aliases), ...Object.values(aliases)];
+        if (names.some((name) => name.trim().toLowerCase() === normalized)) {
+            return abbreviation.toLowerCase();
+        }
+    }
+    return normalized;
+}
+
+function parseGameLineSelection(label, market) {
+    const normalized = label.replace(/\u2212/g, "-").trim();
+
+    if (market === "spread") {
+        const match = normalized.match(/^(.+?)\s+([+-]\d+(?:\.\d+)?)$/);
+        if (!match) return null;
+        return {
+            team: normalizeTeamForOdds(match[1]),
+            line: Number(match[2])
+        };
     }
 
+    if (market === "total") {
+        const match = normalized.match(/^(O|OVER|U|UNDER)\s+(\d+(?:\.\d+)?)$/i);
+        if (!match) return null;
+        return {
+            side: match[1].toUpperCase() === "O" || match[1].toUpperCase() === "OVER" ? "over" : "under",
+            line: Number(match[2])
+        };
+    }
+
+    return market === "moneyline" ? { team: normalizeTeamForOdds(normalized) } : null;
+}
+
+function parseAmericanOdds(text) {
+    const normalized = text?.replace(/\u2212/g, "-").replace(/[^\d-+]/g, "");
+    return parseInt(normalized, 10) || 0;
+}
+
+function getRealPageOddsForPredictions() {
+    if (!Array.isArray(realPageOdds)) return Array(6).fill("");
+
+    return realTextState.map((prediction, index) => {
+        const marketTab = mTabs[Math.floor(index / 2)];
+        const market = marketTab === "Game Winner" ? "moneyline"
+            : marketTab === "Spread" ? "spread"
+            : marketTab === "Total" ? "total"
+            : null;
+        if (!market || !prediction) return "";
+
+        const predictionLabel = prediction.split("\n")[0].trim();
+        const target = parseGameLineSelection(predictionLabel, market);
+        if (!target) return "";
+
+        const matchedOutcome = realPageOdds.find((outcome) => {
+            if (!outcome || typeof outcome.label !== "string" || typeof outcome.odds !== "string") return false;
+            const candidate = parseGameLineSelection(outcome.label, market);
+            if (!candidate) return false;
+
+            if (market === "total") {
+                return candidate.side === target.side && candidate.line === target.line;
+            }
+            if (market === "spread") {
+                return candidate.team === target.team && candidate.line === target.line;
+            }
+            return candidate.team === target.team;
+        });
+
+        return matchedOutcome?.odds || "";
+    });
+}
+
+// ================== RENDER ==================
+function updatePopup() {
     if (!realTextState[0]) {
         secondTable?.classList.remove("active");
         thirdTable?.classList.remove("active");
@@ -969,6 +1022,9 @@ function updatePopup() {
     }
 
     const bankroll = parseFloat(bankrollInput.value) || 0;
+    const oddsTextState = oddsSource === "real-page"
+        ? getRealPageOddsForPredictions()
+        : fdTextState;
 
     const t1 = realTextState[0]?.split("\n")[0]?.trim();
     const t2 = realTextState[1]?.split("\n")[0]?.trim();
@@ -979,14 +1035,14 @@ function updatePopup() {
     const realProb1 = parseRealProb(realTextState[0]);
     const realProb2 = parseRealProb(realTextState[1]);
 
-    output1.innerText = realProb1 ? `${(realProb1 * 100).toFixed(0)}%` : "";
-    output2.innerText = realProb2 ? `${(realProb2 * 100).toFixed(0)}%` : "";
+    setAnimatedText(output1, realProb1 ? `${(realProb1 * 100).toFixed(0)}%` : "");
+    setAnimatedText(output2, realProb2 ? `${(realProb2 * 100).toFixed(0)}%` : "");
 
-    const fdOdds1 = parseInt(fdTextState[0]?.replace(/[^\d-+]/g, "")) || 0;
-    const fdOdds2 = parseInt(fdTextState[1]?.replace(/[^\d-+]/g, "")) || 0;
+    const fdOdds1 = parseAmericanOdds(oddsTextState[0]);
+    const fdOdds2 = parseAmericanOdds(oddsTextState[1]);
 
-    odds1.innerText = fdTextState[0] || "Locked";
-    odds2.innerText = fdTextState[1] || "Locked";
+    setAnimatedText(odds1, oddsTextState[0] || "Locked");
+    setAnimatedText(odds2, oddsTextState[1] || "Locked");
 
     if (!fdOdds1 || !fdOdds2 || !realProb1 || !realProb2) {
         ev1.innerText = "-";
@@ -1046,14 +1102,14 @@ function updatePopup() {
         const realProb3 = parseRealProb(realTextState[2]?.split("\n")[1]?.trim());
         const realProb4 = parseRealProb(realTextState[3]?.split("\n")[1]?.trim());
 
-        output3.innerText = realProb3 ? `${(realProb3 * 100).toFixed(0)}%` : "";
-        output4.innerText = realProb4 ? `${(realProb4 * 100).toFixed(0)}%` : "";
+        setAnimatedText(output3, realProb3 ? `${(realProb3 * 100).toFixed(0)}%` : "");
+        setAnimatedText(output4, realProb4 ? `${(realProb4 * 100).toFixed(0)}%` : "");
 
-        const fdOdds3 = parseInt(fdTextState[2]?.replace(/[^\d-+]/g, "")) || 0;
-        const fdOdds4 = parseInt(fdTextState[3]?.replace(/[^\d-+]/g, "")) || 0;
+        const fdOdds3 = parseAmericanOdds(oddsTextState[2]);
+        const fdOdds4 = parseAmericanOdds(oddsTextState[3]);
 
-        odds3.innerText = fdTextState[2] || "Locked";
-        odds4.innerText = fdTextState[3] || "Locked";
+        setAnimatedText(odds3, oddsTextState[2] || "Locked");
+        setAnimatedText(odds4, oddsTextState[3] || "Locked");
 
         if (!fdOdds3 || !fdOdds4 || !realProb3 || !realProb4) {
             ev3.innerText = "-";
@@ -1115,14 +1171,14 @@ function updatePopup() {
         const realProb5 = parseRealProb(realTextState[4]?.split("\n")[1]?.trim());
         const realProb6 = parseRealProb(realTextState[5]?.split("\n")[1]?.trim());
 
-        output5.innerText = realProb5 ? `${(realProb5 * 100).toFixed(0)}%` : "";
-        output6.innerText = realProb6 ? `${(realProb6 * 100).toFixed(0)}%` : "";
+        setAnimatedText(output5, realProb5 ? `${(realProb5 * 100).toFixed(0)}%` : "");
+        setAnimatedText(output6, realProb6 ? `${(realProb6 * 100).toFixed(0)}%` : "");
 
-        const fdOdds5 = parseInt(fdTextState[4]?.replace(/[^\d-+]/g, "")) || 0;
-        const fdOdds6 = parseInt(fdTextState[5]?.replace(/[^\d-+]/g, "")) || 0;
+        const fdOdds5 = parseAmericanOdds(oddsTextState[4]);
+        const fdOdds6 = parseAmericanOdds(oddsTextState[5]);
 
-        odds5.innerText = fdTextState[4] || "Locked";
-        odds6.innerText = fdTextState[5] || "Locked";
+        setAnimatedText(odds5, oddsTextState[4] || "Locked");
+        setAnimatedText(odds6, oddsTextState[5] || "Locked");
 
         if (!fdOdds5 || !fdOdds6 || !realProb5 || !realProb6) {
             ev5.innerText = "-";
@@ -1172,8 +1228,11 @@ function updatePolls() {
     let polls = "";
     let totalFilled = 0;
     let i = 0;
+    const openPolls = Array.isArray(realPollState)
+        ? realPollState.filter((poll) => !/\bclosed\b/i.test(String(poll?.[4] || "")))
+        : [];
 
-    realPollState.forEach(poll => {
+    openPolls.forEach(poll => {
         const [name, options, chosen, bets, status] = poll;
 
         let isFilled = false;
@@ -1211,7 +1270,7 @@ function updatePolls() {
         <div class="poll-summary">
             <span class="summary-label">Total Polls Filled</span>
             <span class="summary-count">
-                ${totalFilled}<span class="summary-total">/${realPollState.length}</span>
+                ${totalFilled}<span class="summary-total">/${openPolls.length}</span>
             </span>
         </div>
         ${polls}
@@ -1482,6 +1541,10 @@ class PSPPlayerList {
         this.oddStorageKey = `${storageKey}-input-odd`;
         this.placementStorageKey = `${storageKey}-input-placement`;
         this.type = type; // "sport" or "ingame"
+        this.karmaPerPlacementSelect = type === "ingame"
+            ? document.getElementById("psp2-karma-per-placement")
+            : null;
+        this.karmaPerPlacementStorageKey = `${storageKey}-karma-per-placement`;
         this.players = [];
         
         this.init();
@@ -1489,11 +1552,19 @@ class PSPPlayerList {
     
     init() {
         // Load players from storage
-        chrome.storage.local.get([this.storageKey], (res) => {
+        const storageKeys = [this.storageKey];
+        if (this.karmaPerPlacementSelect) {
+            storageKeys.push(this.karmaPerPlacementStorageKey);
+        }
+        chrome.storage.local.get(storageKeys, (res) => {
+            if (this.karmaPerPlacementSelect) {
+                const storedRate = Number(res[this.karmaPerPlacementStorageKey]);
+                this.karmaPerPlacementSelect.value = storedRate === 5 ? "5" : "10";
+            }
             if (res[this.storageKey]) {
                 this.players = res[this.storageKey];
-                this.render();
             }
+            this.render();
         });
         
         // Load input values from storage
@@ -1512,6 +1583,12 @@ class PSPPlayerList {
         this.oddInput.addEventListener("input", () => this.saveInputs());
         this.placementInput.addEventListener("input", () => this.saveInputs());
         this.deleteAllBtn.addEventListener("click", () => this.deleteAll());
+        this.karmaPerPlacementSelect?.addEventListener("change", () => {
+            chrome.storage.local.set({
+                [this.karmaPerPlacementStorageKey]: Number(this.karmaPerPlacementSelect.value)
+            });
+            this.render();
+        });
     }
     
     calculateEV(odd, placementStr) {
@@ -1524,8 +1601,8 @@ class PSPPlayerList {
             let payout;
             
             if (this.type === "ingame") {
-                // PSP in game: min(100, 10*placement)
-                payout = Math.min(100, 10 * placement);
+                const karmaPerPlacement = Number(this.karmaPerPlacementSelect?.value) || 10;
+                payout = Math.min(100, karmaPerPlacement * placement);
             } else {
                 // PSP sport: min(300, 10*min(placement, 20) + max(0, placement-20))
                 payout = Math.min(300, 10 * Math.min(placement, 20) + Math.max(0, placement - 20));
@@ -1676,7 +1753,13 @@ chrome.runtime.onMessage.addListener((message) => {
         updatePopup();
     }
 
+    if (message.type === "REAL_PAGE_ODDS_UPDATE" && oddsSource === "real-page") {
+        realPageOdds = Array.isArray(message.text) ? message.text : [];
+        updatePopup();
+    }
+
     if (message.type === "TEXT_UPDATE_FD") {
+        if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
         fdTextState = message.text;
         updatePopup();
     }
@@ -1684,8 +1767,17 @@ chrome.runtime.onMessage.addListener((message) => {
 
 // ================== INITIAL LOAD ==================
 (async () => {
-    let rTabs = await chrome.tabs.query({ url: "*://*.realsports.io/*" });
-    if (!rTabs?.length) rTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
+    chrome.storage.local.get("oddsSource", ({ oddsSource: savedOddsSource }) => {
+        if (!oddsSourceInitialized) {
+            oddsSource = savedOddsSource === "real-page" ? "real-page" : "fd-page";
+            oddsSourceInitialized = true;
+        }
+        oddsSourceSelect.value = oddsSource;
+        updateOddsSourceHeaders();
+        loadOddsSource();
+    });
+
+    let rTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
     if (rTabs.length) {
         chrome.runtime.sendMessage(
             { type: "READ_REAL_TAB", tabId: rTabs[0].id },
@@ -1716,23 +1808,69 @@ chrome.runtime.onMessage.addListener((message) => {
         chrome.tabs.sendMessage(rTabs[0].id, { type: "START_OBSERVING" });
     }
 
-    const fdTabs = await chrome.tabs.query({ url: "https://sportsbook.fanduel.com/*" });
-    if (fdTabs.length) {
+})();
+
+function loadOddsSource() {
+    fdTextState = ["", "", "", "", "", ""];
+
+    if (oddsSource === "real-page") {
+        fdReady = true;
+        realPageOdds = [];
+        (async () => {
+            const fdTabs = await chrome.tabs.query({ url: "https://sportsbook.fanduel.com/*" });
+            if (oddsSource !== "real-page") return;
+            fdTabs.forEach((tab) => {
+                chrome.tabs.sendMessage(tab.id, { type: "STOP_OBSERVING_FD" });
+            });
+
+            const realTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
+            if (oddsSource !== "real-page" || !realTabs.length) return;
+            chrome.tabs.sendMessage(realTabs[0].id, { type: "START_OBSERVING" });
+            chrome.runtime.sendMessage(
+                { type: "READ_REAL_ODDS", tabId: realTabs[0].id },
+                (res) => {
+                    if (oddsSource !== "real-page") return;
+                    if (res?.error) {
+                        console.error("Could not read Real Page odds:", res.error);
+                        return;
+                    }
+                    if (Array.isArray(res?.text)) {
+                        realPageOdds = res.text;
+                        updatePopup();
+                    }
+                }
+            );
+        })();
+        updatePopup();
+        return;
+    }
+
+    fdReady = false;
+    (async () => {
+        const fdTabs = await chrome.tabs.query({ url: "https://sportsbook.fanduel.com/*" });
+        if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
+        if (!fdTabs.length) {
+            fdReady = true;
+            updatePopup();
+            return;
+        }
+
         chrome.runtime.sendMessage(
             { type: "READ_FD_TAB", tabId: fdTabs[0].id },
             (res) => {
+                if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
                 if (res?.text) {
                     fdTextState = res.text;
-                    fdReady = true;
-                    maybeRender();
                 }
+                fdReady = true;
+                maybeRender();
             }
         );
         chrome.tabs.sendMessage(fdTabs[0].id, {
             type: "START_OBSERVING_FD"
         });
-    }
-})();
+    })();
+}
 
 function maybeRender() {
     updatePolls();
@@ -1741,10 +1879,94 @@ function maybeRender() {
     updatePopup();
 }
 
-switchWrapper.classList.add("no-transition");
+function requestTabData(type, tabId) {
+    return new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type, tabId }, (response) => {
+            if (chrome.runtime.lastError) {
+                resolve({ error: chrome.runtime.lastError.message });
+                return;
+            }
+            resolve(response);
+        });
+    });
+}
 
-window.addEventListener("load", () => {
-    setTimeout(() => {
-        switchWrapper.classList.remove("no-transition");
-    }, 100);  
-});
+function reportRefreshError(source, response) {
+    if (!response?.error) {
+        delete realRefreshErrors[source];
+        return;
+    }
+
+    if (realRefreshErrors[source] !== response.error) {
+        console.error(`Could not refresh ${source}:`, response.error);
+        realRefreshErrors[source] = response.error;
+    }
+}
+
+async function refreshRealPageData() {
+    if (realRefreshInProgress) return;
+    realRefreshInProgress = true;
+
+    try {
+        const realTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
+        if (!realTabs.length) return;
+
+        const tabId = realTabs[0].id;
+        const oddsSourceAtRequest = oddsSource;
+        const [realResponse, pollsResponse, oddsResponse] = await Promise.all([
+            requestTabData("READ_REAL_TAB", tabId),
+            requestTabData("READ_REAL_POLLS", tabId),
+            oddsSourceAtRequest === "real-page"
+                ? requestTabData("READ_REAL_ODDS", tabId)
+                : Promise.resolve(null)
+        ]);
+
+        let changed = false;
+        reportRefreshError("Real Page data", realResponse);
+        if (!realResponse?.error && Array.isArray(realResponse?.text)) {
+            const nextTeamNames = Array.isArray(realResponse.teamName) ? realResponse.teamName : [];
+            const nextTabs = Array.isArray(realResponse.mTabs) ? realResponse.mTabs : [];
+            changed =
+                JSON.stringify(realTextState) !== JSON.stringify(realResponse.text) ||
+                JSON.stringify(realTeamNames) !== JSON.stringify(nextTeamNames) ||
+                JSON.stringify(mTabs) !== JSON.stringify(nextTabs) ||
+                ufc !== !!realResponse.ufc;
+
+            realTextState = realResponse.text;
+            realTeamNames = nextTeamNames;
+            mTabs = nextTabs;
+            ufc = !!realResponse.ufc;
+            realReady = true;
+        }
+
+        reportRefreshError("Real Page polls", pollsResponse);
+        if (!pollsResponse?.error && Array.isArray(pollsResponse?.text)) {
+            if (JSON.stringify(realPollState) !== JSON.stringify(pollsResponse.text)) {
+                changed = true;
+            }
+            realPollState = pollsResponse.text;
+            pollsReady = true;
+        }
+
+        if (oddsSourceAtRequest === "real-page" && oddsSource === "real-page") {
+            reportRefreshError("Real Page odds", oddsResponse);
+            if (!oddsResponse?.error && Array.isArray(oddsResponse?.text)) {
+                if (JSON.stringify(realPageOdds) !== JSON.stringify(oddsResponse.text)) {
+                    changed = true;
+                }
+                realPageOdds = oddsResponse.text;
+            }
+        }
+
+        if (changed) {
+            sendTeamsToFanDuel();
+            updatePopup();
+        }
+    } finally {
+        realRefreshInProgress = false;
+    }
+}
+
+refreshRealPageData();
+const realRefreshInterval = setInterval(refreshRealPageData, 1000);
+window.addEventListener("unload", () => clearInterval(realRefreshInterval));
