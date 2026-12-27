@@ -8,7 +8,7 @@
         "storage"
     ],
     "host_permissions": [
-        "https://realsports.io/*",
+        "*://*.realapp.com/*",
         "https://sportsbook.fanduel.com/*"
     ],
     "background": {
@@ -19,7 +19,7 @@
     },
     "content_scripts": [
         {
-            "matches": ["https://realsports.io/*"],
+            "matches": ["*://*.realapp.com/*"],
             "js": ["content_real.js"],
             "run_at": "document_idle"
         },
