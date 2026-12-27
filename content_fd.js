@@ -201,6 +201,11 @@ function startObserving() {
     });
 }
 
+function stopObserving() {
+    observer?.disconnect();
+    observer = null;
+}
+
 // ================== MESSAGE LISTENER ==================
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.type === "SET_ACTIVE_TEAMS") {
@@ -211,6 +216,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     if (request.type === "START_OBSERVING_FD") {
         startObserving();
+    }
+
+    if (request.type === "STOP_OBSERVING_FD") {
+        stopObserving();
     }
 
     if (request.type === "GET_FD_TEXT") {
@@ -245,6 +254,5 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 // ================== CLEANUP ==================
 window.addEventListener("beforeunload", () => {
-    observer?.disconnect();
-    observer = null;
+    stopObserving();
 });
