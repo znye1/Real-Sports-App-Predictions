@@ -18,11 +18,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         messageToSend = { type: "GET_FD_TEXT" };
     }
 
-    if (request.type === "READ_FD_ML") {
+    if (request.type === "READ_FD_ODDS") {
         messageToSend = {
-            type: "GET_FD_ML",
+            type: "GET_FD_ODDS",
             teamName: request.teamName,
-            teamNames: request.teamNames
+            teamNames: request.teamNames,
+            market: request.market,
+            spread: request.spread
         };
     }
 
@@ -60,6 +62,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         sendResponse({
             text: response.text,
+            market: response.market || "",
+            error: response.error || "",
             teamName: response.teamName || [],
             ufc: response.ufc || false,
             mTabs: response.mTabs || []
