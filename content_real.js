@@ -156,6 +156,7 @@ function extractPolls() {
             if (!pollName || !choicesContainer || /\bclosed\b/i.test(pollStatus)) continue;
 
             const choices = [];
+            const odds = [];
             const chosen = [];
             const bets = [];
             let choiceElements = Array.from(choicesContainer.querySelectorAll('div[aria-disabled="true"][tabindex="-1"]'));
@@ -168,11 +169,15 @@ function extractPolls() {
                 const rawChoiceText = choice.querySelector("div[dir='auto']")?.innerText?.replace(/\s+/g, " ").trim();
                 if (!rawChoiceText) continue;
 
-                const odd = rawChoiceText.match(/[+\-\u2212]\s?\d+(?:\.\d+)?$/);
-                const choiceText = odd
-                    ? rawChoiceText.slice(0, odd.index).trim()
-                    : rawChoiceText;
+                const findAmericanOdds = (text) => (text.match(/[+\-\u2212]\s?\d+(?:\.\d+)?/g) || [])
+                    .find((value) => Math.abs(Number(value.replace(/\s+/g, "").replace("\u2212", "-"))) >= 100) || "";
+                const oddInLabel = findAmericanOdds(rawChoiceText);
+                const odd = oddInLabel || findAmericanOdds(choice.innerText);
+                const choiceText = rawChoiceText.replace(oddInLabel, "").trim();
                 choices.push(choiceText);
+                odds.push(odd
+                    ? odd.replace(/\s+/g, "").replace("\u2212", "-")
+                    : "");
 
                 if (choice.style.backgroundColor) {
                     chosen.push(true);
@@ -185,7 +190,7 @@ function extractPolls() {
             }
 
             if (choices.length) {
-                pollList.push([pollName, choices, chosen, bets, pollStatus]);
+                pollList.push([pollName, choices, chosen, bets, pollStatus, odds]);
             }
         }
 
@@ -200,27 +205,63 @@ function extractDOTD() {
     const teamNames = [];
     const teamOdds = [];
     const teamChosen = [];
+    const teamSpreads = [];
+    const teamMarkets = [];
 
     if (!divs) {
-        return [teamNames, teamOdds, teamChosen];
+        return [teamNames, teamOdds, teamChosen, teamSpreads, teamMarkets];
     }
 
-    for (const teamDiv of divs.childNodes) {
-        const details = teamDiv.firstElementChild?.children?.[1];
-        const odds = details?.firstElementChild?.children?.[0]?.innerText?.trim();
-        const chosen = details?.children?.[1]?.firstElementChild?.children?.[0]?.innerText?.trim();
+    const readDirectText = (element) => Array.from(element?.childNodes || [])
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
 
-        if (!details || !odds || !chosen) {
+    for (const teamDiv of divs.children) {
+        const details = teamDiv.firstElementChild?.children?.[1];
+        const outcomeElement = details?.firstElementChild;
+        const renderedOutcomeText = outcomeElement?.innerText
+            ?.replace(/\s+/g, " ")
+            .trim() || "";
+        const priceMatch = renderedOutcomeText.match(/(?:^|\s)([+-]\d{2,4})$/);
+        const price = priceMatch?.[1]
+            || outcomeElement?.querySelector("span")?.innerText?.trim()
+            || "";
+        const outcomeLabel = priceMatch
+            ? renderedOutcomeText.slice(0, priceMatch.index).trim()
+            : readDirectText(outcomeElement) || renderedOutcomeText;
+        const chosenElement = details?.children?.[1]?.firstElementChild?.children?.[0];
+        const chosenText = chosenElement?.innerText?.trim() || "";
+        const chosenCount = chosenText.match(/\(([\d,.]+)\s*([km]?)\)/i)
+            || chosenText.match(/^([\d,.]+)\s*([km]?)$/i);
+        const countValue = Number(chosenCount?.[1]?.replace(/,/g, ""));
+        const countMultiplier = chosenCount?.[2]?.toLowerCase() === "k"
+            ? 1000
+            : chosenCount?.[2]?.toLowerCase() === "m" ? 1000000 : 1;
+        const chosen = Number.isFinite(countValue)
+            ? String(Math.round(countValue * countMultiplier))
+            : "";
+
+        if (!details || !outcomeLabel || !chosen) {
             continue;
         }
 
-        const name = details.firstElementChild.innerText?.trim().split(" ")[0];
-        teamNames.push(name || "");
-        teamOdds.push(odds);
+        const spreadMatch = outcomeLabel.match(/(?:^|\s)([+-]\d+(?:\.\d+)?)\s*$/);
+        const hasSpread = Boolean(spreadMatch);
+        const name = hasSpread
+            ? outcomeLabel.slice(0, spreadMatch.index).trim()
+            : outcomeLabel;
+        if (!name) continue;
+        teamNames.push(name);
+        teamOdds.push(hasSpread ? "+100" : price);
         teamChosen.push(chosen);
+        teamSpreads.push(hasSpread ? spreadMatch[1] : "");
+        teamMarkets.push(hasSpread ? "spread" : "moneyline");
     }
 
-    return [teamNames, teamOdds, teamChosen];
+    return [teamNames, teamOdds, teamChosen, teamSpreads, teamMarkets];
 }
 
 // Start observing DOM changes for live updates
@@ -275,8 +316,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     } else if (request.type === "GET_REAL_ODDS") {
         sendResponse({ text: extractGameLinesText() });
     } else if (request.type === "GET_REAL_DOTD") {
-        const [teamNames, teamOdds, teamChosen] = extractDOTD();
-        sendResponse({ text: [teamNames, teamOdds, teamChosen] });
+        sendResponse({ text: extractDOTD() });
     }
     return true; // Keep channel open for async responses
 });
