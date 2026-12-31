@@ -107,26 +107,146 @@ const moreCalculatorInputs = document.querySelectorAll(".more-calculator-input")
 const dotd_calculate_btn = document.getElementById("dotd-calculate-btn");
 const dotd_warning = document.getElementById("dotd-warning");
 const dotd_table_body = document.getElementById("dotd-table-body");
+const dotd_sort = document.getElementById("dotd-sort");
+let dotdRows = [];
+let dotdSortMode = "original";
+const DOTD_TABLE_VERSION = 2;
+
+function calculateDotdEV(fdFairOdds, realOdds, selected, allSelected) {
+    const fairOdds = correctAmericanOdd(String(fdFairOdds || "").trim());
+    const offeredOdds = correctAmericanOdd(String(realOdds || "").trim());
+    const selectedCount = parseFloat(getDotdSelectedCount(selected));
+    if (
+        !correctOddsInput(fairOdds)
+        || !correctOddsInput(offeredOdds)
+        || !Number.isFinite(selectedCount)
+    ) return "";
+
+    const fairProb = americanToImpliedProb(parseFloat(fairOdds));
+    const sortedSelections = allSelected
+        .map((value) => parseFloat(getDotdSelectedCount(value)))
+        .filter(Number.isFinite)
+        .sort((a, b) => b - a);
+    if (!sortedSelections.includes(selectedCount)) return "";
+    const rank = sortedSelections.filter((count) => count > selectedCount).length + 1;
+
+    const profitDecimalOdds = parseFloat(americanToDecimal(offeredOdds)) - 1;
+    return Math.round((20 * Math.min(rank, 10) + profitDecimalOdds * 100) * fairProb * 100) / 100;
+}
+
+function calculateDotdFairOdds(fdOdds) {
+    if (!Array.isArray(fdOdds)) return "";
+    const odds = fdOdds.map((value) => parseInt(value, 10));
+    if (odds.length === 2 && odds.every(Number.isFinite)) {
+        return impliedProbToAmerican(worstCaseFairProb(odds[0], odds[1], 0));
+    }
+    if (odds.length === 3 && odds.every(Number.isFinite)) {
+        return impliedProbToAmerican(worstCaseFairProbThreeWay(odds[0], odds[1], odds[2], 0));
+    }
+    return "";
+}
+
+function getDotdSelectedCount(value) {
+    const text = String(value ?? "").trim();
+    const count = text.match(/\(([\d,.]+)\s*([km]?)\)/i)
+        || text.match(/^([\d,.]+)\s*([km]?)$/i);
+    if (!count) return "";
+
+    const valueNumber = Number(count[1].replace(/,/g, ""));
+    if (!Number.isFinite(valueNumber)) return "";
+    const multiplier = count[2].toLowerCase() === "k"
+        ? 1000
+        : count[2].toLowerCase() === "m" ? 1000000 : 1;
+    return String(Math.round(valueNumber * multiplier));
+}
 
 function renderDotdTable(rows) {
     dotd_table_body.innerHTML = "";
+    dotdRows = rows;
+    const allSelected = rows.map((rowValues) => rowValues[2]);
+    const displayRows = rows.map((values, index) => ({ values, index }));
 
     rows.forEach((values) => {
+        values[4] = calculateDotdEV(values[3], values[1], values[2], allSelected);
+    });
+    const validEVs = rows.map((values) => parseFloat(values[4])).filter(Number.isFinite);
+    const bestEV = validEVs.length ? Math.max(...validEVs) : null;
+
+    if (dotdSortMode === "selected-desc" || dotdSortMode === "selected-asc") {
+        const direction = dotdSortMode === "selected-desc" ? -1 : 1;
+        displayRows.sort((a, b) => {
+            const selectedA = parseFloat(getDotdSelectedCount(a.values[2]));
+            const selectedB = parseFloat(getDotdSelectedCount(b.values[2]));
+            if (!Number.isFinite(selectedA)) return Number.isFinite(selectedB) ? 1 : a.index - b.index;
+            if (!Number.isFinite(selectedB)) return -1;
+            return (selectedA - selectedB) * direction || a.index - b.index;
+        });
+    } else if (dotdSortMode === "ev-desc" || dotdSortMode === "ev-asc") {
+        const direction = dotdSortMode === "ev-desc" ? -1 : 1;
+        displayRows.sort((a, b) => {
+            const evA = parseFloat(a.values[4]);
+            const evB = parseFloat(b.values[4]);
+            if (!Number.isFinite(evA)) return Number.isFinite(evB) ? 1 : a.index - b.index;
+            if (!Number.isFinite(evB)) return -1;
+            return (evA - evB) * direction || a.index - b.index;
+        });
+    }
+
+    displayRows.forEach(({ values }) => {
         const row = document.createElement("tr");
-        values.forEach((value) => {
+        values.forEach((value, columnIndex) => {
             const cell = document.createElement("td");
-            cell.textContent = value;
+            if (columnIndex === 4 && parseFloat(value) === bestEV) {
+                cell.className = "dotd-best-ev";
+            }
+            if (columnIndex === 2 || columnIndex === 3) {
+                const input = document.createElement("input");
+                input.type = "text";
+                input.className = "dotd-input";
+                input.value = columnIndex === 2
+                    ? getDotdSelectedCount(value)
+                    : value ?? "";
+                input.setAttribute("aria-label", columnIndex === 2 ? "Selected" : "FD Fair Odds");
+                input.addEventListener("change", () => {
+                    values[columnIndex] = input.value.trim();
+                    renderDotdTable(rows);
+                    chrome.storage.local.set({
+                        dotdTableRows: rows,
+                        dotdFairOdds: true,
+                        dotdTableVersion: DOTD_TABLE_VERSION
+                    });
+                });
+                cell.appendChild(input);
+            } else {
+                cell.textContent = value;
+            }
             row.appendChild(cell);
         });
         dotd_table_body.appendChild(row);
     });
 }
 
-chrome.storage.local.get("dotdTableRows", ({ dotdTableRows }) => {
-    if (Array.isArray(dotdTableRows)) {
-        renderDotdTable(dotdTableRows);
-    }
+dotd_sort.addEventListener("change", () => {
+    dotdSortMode = dotd_sort.value;
+    chrome.storage.local.set({ dotdSortMode });
+    renderDotdTable(dotdRows);
 });
+
+chrome.storage.local.get(
+    ["dotdTableRows", "dotdFairOdds", "dotdSortMode", "dotdTableVersion"],
+    ({ dotdTableRows, dotdFairOdds, dotdSortMode: savedSortMode, dotdTableVersion }) => {
+        const validSortModes = ["original", "selected-desc", "selected-asc", "ev-desc", "ev-asc"];
+        dotdSortMode = validSortModes.includes(savedSortMode) ? savedSortMode : "original";
+        dotd_sort.value = dotdSortMode;
+        if (
+            dotdFairOdds === true
+            && Array.isArray(dotdTableRows)
+            && dotdTableVersion === DOTD_TABLE_VERSION
+        ) {
+            renderDotdTable(dotdTableRows);
+        }
+    }
+);
 
 const pregame = document.getElementById("pregame");
 const bankrollInput = document.getElementById("bankroll");
@@ -140,6 +260,7 @@ let realPageOdds = [];
 let realTeamNames = ["", ""];   
 let lastValidTeams = ["", ""];
 let realPollState = [];
+const oddsAnimationPending = Array(6).fill(false);
 let ufc = false
 let mTabs = [];
 let oddsSource = "fd-page";
@@ -206,6 +327,18 @@ tabs.forEach(tab => {
     });
 });
 
+function getPollOptionOdds(poll, index) {
+    const odds = poll[5]?.[index];
+    if (typeof odds === "string" && /^[+\-]\d+(?:\.\d+)?$/.test(odds)) {
+        return odds;
+    }
+
+    const legacyOdds = String(poll[1][index] || "").match(/[+\-\u2212]\s?\d+(?:\.\d+)?$/);
+    return legacyOdds
+        ? legacyOdds[0].replace(/\s+/g, "").replace("\u2212", "-")
+        : "+100";
+}
+
 pollcard.addEventListener("click", (e) => {
     const pollEl = e.target.closest(".poll");
     if (!pollEl) return;
@@ -239,34 +372,12 @@ pollcard.addEventListener("click", (e) => {
 
             values.push(payout ? payout : "50 (10 payout)");
 
-            const team1_split = data[1][0].split(" ");
-            if (
-                (team1_split.at(-1).startsWith("-") ||
-                team1_split.at(-1).startsWith("+")) &&
-                !team1_split.at(-1).includes(".")
-            ) {
-                values.push(team1_split.slice(0, -1).join(" "));
-                values.push(team1_split.at(-1));
-            } else {
-                values.push(data[1][0]);
-                values.push("");
-            }
-
+            values.push(data[1][0]);
+            values.push(getPollOptionOdds(data, 0));
             values.push(fdOdd1 ? fdOdd1 : "");
 
-            const team2_split = data[1][1].split(" ");
-            if (
-                (team2_split.at(-1).startsWith("-") ||
-                team2_split.at(-1).startsWith("+")) &&
-                !team2_split.at(-1).includes(".")
-            ) {
-                values.push(team2_split.slice(0, -1).join(" "));
-                values.push(team2_split.at(-1));
-            } else {
-                values.push(data[1][1]);
-                values.push("");
-            }
-
+            values.push(data[1][1]);
+            values.push(getPollOptionOdds(data, 1));
             values.push(fdOdd2 ? fdOdd2 : "");
 
             chrome.storage.local.set({ "two-way": values }, () => {
@@ -302,49 +413,16 @@ pollcard.addEventListener("click", (e) => {
 
             values.push(payout ? payout : "50 (10 payout)");
 
-            const team1_split = data[1][0].split(" ");
-            if (
-                (team1_split.at(-1).startsWith("-") ||
-                team1_split.at(-1).startsWith("+")) &&
-                !team1_split.at(-1).includes(".")
-            ) {
-                values.push(team1_split.slice(0, -1).join(" "));
-                values.push(team1_split.at(-1));
-            } else {
-                values.push(data[1][0]);
-                values.push("");
-            }
-
+            values.push(data[1][0]);
+            values.push(getPollOptionOdds(data, 0));
             values.push(fdOdd1 ? fdOdd1 : "");
 
-            const team2_split = data[1][1].split(" ");
-            if (
-                (team2_split.at(-1).startsWith("-") ||
-                team2_split.at(-1).startsWith("+")) &&
-                !team2_split.at(-1).includes(".")
-            ) {
-                values.push(team2_split.slice(0, -1).join(" "));
-                values.push(team2_split.at(-1));
-            } else {
-                values.push(data[1][1]);
-                values.push("");
-            }
-
+            values.push(data[1][1]);
+            values.push(getPollOptionOdds(data, 1));
             values.push(fdOdd2 ? fdOdd2 : "");
 
-            const team3_split = data[1][2].split(" ");
-            if (
-                (team3_split.at(-1).startsWith("-") ||
-                team3_split.at(-1).startsWith("+")) &&
-                !team3_split.at(-1).includes(".")
-            ) {
-                values.push(team3_split.slice(0, -1).join(" "));
-                values.push(team3_split.at(-1));
-            } else {
-                values.push(data[1][2]);
-                values.push("");
-            }
-
+            values.push(data[1][2]);
+            values.push(getPollOptionOdds(data, 2));
             values.push(fdOdd3 ? fdOdd3 : "");
 
             chrome.storage.local.set({ "three-way": values }, () => {
@@ -414,95 +492,167 @@ more_calculator.addEventListener("input", () => {
 oddsSourceSelect.addEventListener("change", () => {
     oddsSource = oddsSourceSelect.value;
     oddsSourceInitialized = true;
+    oddsAnimationPending.fill(true);
     chrome.storage.local.set({ oddsSource });
     updateOddsSourceHeaders();
+    if (oddsSource === "fd-page") {
+        sendTeamsToFanDuel();
+    }
     loadOddsSource();
 });
 
 dotd_calculate_btn.addEventListener("click", async () => {
+    dotdSortMode = "original";
+    dotd_sort.value = dotdSortMode;
+    chrome.storage.local.set({ dotdSortMode });
     dotd_warning.innerText = "";
     dotd_table_body.innerHTML = "";
+    await chrome.storage.local.remove(["dotdTableRows", "dotdFairOdds", "dotdTableVersion"]);
     
-    let rTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
-    if (rTabs.length) {
-        chrome.runtime.sendMessage(
-            { type: "READ_REAL_DOTD", tabId: rTabs[0].id },
-            async (res) => {
-                console.log(res);
-                if (chrome.runtime.lastError || !res || res.error) {
-                    dotd_warning.innerText = "Could not read data from the Real Sports tab";
-                    return;
-                }
-    
-                const [teamNames, teamOdds, teamChosen] = res.text || [[], [], []];
-                console.log(teamNames, teamOdds, teamChosen);
+    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const realTabs = await chrome.tabs.query({ url: "*://*.realapp.com/*" });
+    const activeRealTab = realTabs.find((tab) => tab.id === activeTabs[0]?.id);
+    const orderedRealTabs = [
+        ...(activeRealTab ? [activeRealTab] : []),
+        ...realTabs.filter((tab) => tab.id !== activeRealTab?.id)
+    ];
+    let realResponse = null;
+    let readRealTab = false;
 
-                if (!teamNames?.length && !teamOdds?.length && !teamChosen?.length) {
-                    dotd_warning.innerText = "No matching elements found";
-                    return;
-                }
-    
-                const max = Math.max(teamNames?.length || 0, teamOdds?.length || 0, teamChosen?.length || 0);
-                const fdTabs = await chrome.tabs.query({ url: "https://sportsbook.fanduel.com/*" });
-                const fdTabId = fdTabs[0]?.id;
-
-                const getFdOdds = (teamName) => new Promise((resolve) => {
-                    if (fdTabId === undefined || fdTabId === null) {
-                        resolve("");
+    for (const tab of orderedRealTabs) {
+        const candidate = await new Promise((resolve) => {
+            chrome.runtime.sendMessage(
+                { type: "READ_REAL_DOTD", tabId: tab.id },
+                (response) => {
+                    if (chrome.runtime.lastError || !response || response.error) {
+                        console.warn("Could not read DOTD from RealApp tab:", tab.id);
+                        resolve(null);
                         return;
                     }
-
-                    chrome.runtime.sendMessage(
-                        {
-                            type: "READ_FD_ML",
-                            tabId: fdTabId,
-                            teamName,
-                            teamNames: TEAM_MAP[teamName]
-                                ? Object.values(TEAM_MAP[teamName])
-                                : [teamName]
-                        },
-                        (fdRes) => {
-                            console.log(fdRes);
-                            if (chrome.runtime.lastError || !fdRes || fdRes.error) {
-                                resolve("");
-                                return;
-                            }
-                            resolve(fdRes.text || "");
-                        }
-                    );
-                });
-
-                const rows = [];
-                for (let i = 0; i < max; i++) {
-                    const fdOdds = await getFdOdds(teamNames?.[i] ?? "");
-                    let ev;
-
-                    if (fdOdds) {
-                        const cur = teamChosen?.[i] ?? "";
-                        const sortedArray = [...teamChosen].sort((a, b) => b - a);
-                        const rank = sortedArray.indexOf(cur) + 1;
-                        const dec = Math.round((americanToDecimal(fdOdds) - 1) * 100);
-                        const prob = americanToImpliedProb(fdOdds) * 100;
-                        //fix ev
-                        ev = Math.round((Math.min(20*rank, 200) + dec) * prob * 100) / 100;
-                    } else {
-                        ev = "";
-                    }
-
-                    rows.push([
-                        teamNames?.[i] ?? "",
-                        teamOdds?.[i] ?? "",
-                        teamChosen?.[i] ?? "",
-                        fdOdds,
-                        ev
-                    ]);
+                    resolve(response);
                 }
+            );
+        });
+        if (!candidate) continue;
 
-                renderDotdTable(rows);
-                chrome.storage.local.set({ dotdTableRows: rows });
-            }
-        );
+        readRealTab = true;
+        const [candidateNames, candidateOdds, candidateSelected] =
+            candidate.text || [[], [], []];
+        if (candidateNames?.length || candidateOdds?.length || candidateSelected?.length) {
+            realResponse = candidate;
+            break;
+        }
     }
+
+    if (!realResponse) {
+        dotd_warning.innerText = readRealTab
+            ? "No matching elements found"
+            : "Could not read data from the Real Sports tab";
+        return;
+    }
+
+    const [teamNames, teamOdds, teamChosen, teamSpreads, teamMarkets] =
+        realResponse.text || [[], [], [], [], []];
+    console.log(teamNames, teamOdds, teamChosen, teamSpreads, teamMarkets);
+
+    const max = Math.max(
+        teamNames?.length || 0,
+        teamOdds?.length || 0,
+        teamChosen?.length || 0,
+        teamSpreads?.length || 0,
+        teamMarkets?.length || 0
+    );
+    const fdTabs = await chrome.tabs.query({ url: "https://sportsbook.fanduel.com/*" });
+    let preferredFdTabId = fdTabs.find((tab) => tab.id === activeTabs[0]?.id)?.id ?? null;
+
+    const getFdOdds = async (teamName, spread, market) => {
+        if (market === "spread" && !spread) {
+            console.warn("DOTD spread outcome is missing its spread line:", teamName);
+            return [];
+        }
+
+        const aliases = TEAM_MAP[teamName]
+            ? Object.values(TEAM_MAP[teamName])
+            : [teamName];
+        const orderedFdTabs = [
+            ...fdTabs.filter((tab) => tab.id === preferredFdTabId),
+            ...fdTabs.filter((tab) => tab.id !== preferredFdTabId)
+        ];
+
+        for (const tab of orderedFdTabs) {
+            if (tab.id === undefined || tab.id === null) continue;
+            const response = await new Promise((resolve) => {
+                chrome.runtime.sendMessage(
+                    {
+                        type: "READ_FD_ODDS",
+                        tabId: tab.id,
+                        teamName,
+                        teamNames: aliases,
+                        market,
+                        spread
+                    },
+                    (fdResponse) => {
+                        if (chrome.runtime.lastError || !fdResponse || fdResponse.error) {
+                            console.warn("Could not read DOTD odds from FanDuel tab:", tab.id);
+                            resolve(null);
+                            return;
+                        }
+                        resolve(fdResponse);
+                    }
+                );
+            });
+            if (!response) continue;
+            if (response.market !== market) {
+                console.warn("FanDuel returned the wrong DOTD market:", {
+                    expected: market,
+                    received: response.market,
+                    teamName,
+                    spread
+                });
+                continue;
+            }
+
+            const odds = Array.isArray(response.text)
+                ? response.text
+                : response.text ? [response.text] : [];
+            const foundMarket = market === "spread"
+                ? odds.length === 2 && odds.every(Boolean)
+                : Boolean(odds[0]);
+            if (foundMarket) {
+                preferredFdTabId = tab.id;
+                return odds;
+            }
+        }
+
+        console.warn("No matching FanDuel DOTD market found:", { teamName, spread, market });
+        return [];
+    };
+
+    const rows = [];
+    for (let i = 0; i < max; i++) {
+        const spread = teamSpreads?.[i] ?? "";
+        const market = teamMarkets?.[i] === "spread" || spread
+            ? "spread"
+            : "moneyline";
+        const fdOdds = calculateDotdFairOdds(
+            await getFdOdds(teamNames?.[i] ?? "", spread, market)
+        );
+        const realOdds = spread ? "+100" : (teamOdds?.[i] ?? "");
+        rows.push([
+            [teamNames?.[i], spread].filter(Boolean).join(" "),
+            realOdds,
+            teamChosen?.[i] ?? "",
+            fdOdds,
+            ""
+        ]);
+    }
+
+    renderDotdTable(rows);
+    chrome.storage.local.set({
+        dotdTableRows: rows,
+        dotdFairOdds: true,
+        dotdTableVersion: DOTD_TABLE_VERSION
+    });
 });
 
 import { TEAM_MAP } from "./team_map.js";
@@ -575,24 +725,41 @@ function switchCalculator(targetId, save = true) {
 }
 
 function normalizeTeamName(raw, teamName) {
-    return TEAM_MAP[raw]?.[teamName] ?? null;
+    const aliases = TEAM_MAP[raw?.trim().toUpperCase()];
+    if (!aliases || !teamName) return null;
+
+    const normalize = (name) => name.trim().toLowerCase().replace(/\s+/g, " ");
+    const normalizedName = normalize(teamName);
+    const matches = Object.entries(aliases)
+        .filter(([alias, fullName]) => {
+            const normalizedAlias = normalize(alias);
+            const normalizedFullName = normalize(fullName);
+            return normalizedName === normalizedAlias
+                || normalizedName === normalizedFullName
+                || normalizedFullName.endsWith(` ${normalizedName}`)
+                || normalizedName.endsWith(` ${normalizedAlias}`);
+        })
+        .map(([, fullName]) => fullName);
+    const uniqueMatches = [...new Set(matches)];
+
+    return uniqueMatches.length === 1 ? uniqueMatches[0] : null;
 }
 
-function sendTeamsToFanDuel() {
-    if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
+function sendTeamsToFanDuel(tabId) {
+    if (!oddsSourceInitialized || oddsSource !== "fd-page") return Promise.resolve(false);
 
     if (realTeamNames[0] && realTeamNames[1]) {
         lastValidTeams = [...realTeamNames];
     };
 
-    if (!lastValidTeams[0] || !lastValidTeams[1]) return;
+    if (!lastValidTeams[0] || !lastValidTeams[1]) return Promise.resolve(false);
 
-    const raw1 = realTextState[0].split("\n")[0];
-    const raw2 = realTextState[1].split("\n")[0];
-    if (!raw1 || !raw2) return;
+    const raw1 = realTextState[0]?.split("\n")[0];
+    const raw2 = realTextState[1]?.split("\n")[0];
+    if (!raw1 || !raw2) return Promise.resolve(false);
 
-    const teamName1 = realTeamNames[0].split("\n")[0];
-    const teamName2 = realTeamNames[1].split("\n")[0];
+    const teamName1 = (realTeamNames[0] || lastValidTeams[0]).split("\n")[0];
+    const teamName2 = (realTeamNames[1] || lastValidTeams[1]).split("\n")[0];
 
     let teamA = teamName1;
     let teamB = teamName2;
@@ -602,74 +769,68 @@ function sendTeamsToFanDuel() {
         teamB = normalizeTeamName(raw2, teamName2);
     }
     
-    if (!teamA || !teamB) return;
-
-    if (realTextState[2] && realTextState[3]) {
-        const raw3 = realTextState[2].split("\n")[0].split(" ");
-        const raw4 = realTextState[3].split("\n")[0].split(" ");
-        if (!raw3 || !raw4) return;
-
-        let teamName3 = [raw3[0], raw3[1]];
-        let teamName4 = [raw4[0], raw4[1]];
-
-        if (mTabs[1] === "Spread") {
-            teamName3 = [teamA, raw3[1]];
-            teamName4 = [teamB, raw4[1]];
-        }
-
-        if (realTextState[4] && realTextState[5]) {
-            const raw5 = realTextState[4].split("\n")[0].split(" ");
-            const raw6 = realTextState[5].split("\n")[0].split(" ");
-            if (!raw5 || !raw6) return;
-
-            let teamName5 = [raw5[0], raw5[1]];
-            let teamName6 = [raw6[0], raw6[1]];
-
-            if (mTabs[2] === "Spread") {
-                teamName5 = [teamA, raw5[1]];
-                teamName6 = [teamB, raw6[1]];
-            }
-
-            chrome.tabs.query(
-                { url: "https://sportsbook.fanduel.com/*" },
-                (tabs) => {
-                    if (!tabs?.length) return;
-                    chrome.tabs.sendMessage(tabs[0].id, {
-                        type: "SET_ACTIVE_TEAMS",
-                        teams: [teamA, teamB, teamName3, teamName4, teamName5, teamName6],
-                        ufc: ufc,
-                        mTabs: mTabs
-                    });
-                }
-            );
-        } else {
-            chrome.tabs.query(
-                { url: "https://sportsbook.fanduel.com/*" },
-                (tabs) => {
-                    if (!tabs?.length) return;
-                    chrome.tabs.sendMessage(tabs[0].id, {
-                        type: "SET_ACTIVE_TEAMS",
-                        teams: [teamA, teamB, teamName3, teamName4],
-                        ufc: ufc,
-                        mTabs: mTabs
-                    });
-                }
-            );
-        }
-    } else {
-        chrome.tabs.query(
-            { url: "https://sportsbook.fanduel.com/*" },
-            (tabs) => {
-                if (!tabs?.length) return;
-                chrome.tabs.sendMessage(tabs[0].id, {
-                    type: "SET_ACTIVE_TEAMS",
-                    teams: [teamA, teamB],
-                    ufc: ufc,
-                    mTabs: mTabs
-                });
-            }
-        );
+    if (!teamA || !teamB) {
+        console.warn("Could not match RealApp teams to FanDuel:", {
+            raw: [raw1, raw2],
+            names: [teamName1, teamName2]
+        });
+        return Promise.resolve(false);
     }
+
+    const teams = [teamA, teamB];
+    for (const index of [2, 4]) {
+        if (!realTextState[index] || !realTextState[index + 1]) break;
+
+        const rawA = realTextState[index].split("\n")[0].trim().split(/\s+/);
+        const rawB = realTextState[index + 1].split("\n")[0].trim().split(/\s+/);
+        let marketTeamA = [rawA[0], rawA[1]];
+        let marketTeamB = [rawB[0], rawB[1]];
+
+        if (mTabs[Math.floor(index / 2)] === "Spread") {
+            marketTeamA = [teamA, rawA[1]];
+            marketTeamB = [teamB, rawB[1]];
+        }
+
+        teams.push(marketTeamA, marketTeamB);
+    }
+
+    const message = {
+        type: "SET_ACTIVE_TEAMS",
+        teams,
+        ufc,
+        mTabs
+    };
+
+    return new Promise((resolve) => {
+        const sendToTab = (targetTabId) => {
+            chrome.tabs.sendMessage(targetTabId, message, () => {
+                if (chrome.runtime.lastError) {
+                    console.error("Could not set active FanDuel teams:", chrome.runtime.lastError.message);
+                    resolve(false);
+                    return;
+                }
+                resolve(true);
+            });
+        };
+
+        if (tabId !== undefined && tabId !== null) {
+            sendToTab(tabId);
+            return;
+        }
+
+        chrome.tabs.query({ url: "https://sportsbook.fanduel.com/*" }, (tabs) => {
+            if (chrome.runtime.lastError) {
+                console.error("Could not find FanDuel tabs:", chrome.runtime.lastError.message);
+                resolve(false);
+                return;
+            }
+            if (!tabs?.length) {
+                resolve(false);
+                return;
+            }
+            sendToTab(tabs[0].id);
+        });
+    });
 }
 
 function isValidTeamName(str) {
@@ -878,14 +1039,19 @@ function animateValue(el, className = "update") {
     }, 300);
 }
 
-function setAnimatedText(el, value) {
+function setAnimatedText(el, value, force = false) {
     const text = value ?? "";
-    if (el.textContent === text) return;
+    if (el.textContent === text && !force) return;
 
     const span = document.createElement("span");
     span.className = "live-text-update";
     span.textContent = text;
     el.replaceChildren(span);
+}
+
+function setOddsText(el, value, index) {
+    setAnimatedText(el, value || "Locked", oddsAnimationPending[index] && !!value);
+    if (value) oddsAnimationPending[index] = false;
 }
 
 function animateStake(stakeEl) {
@@ -982,7 +1148,7 @@ function getRealPageOddsForPredictions() {
     if (!Array.isArray(realPageOdds)) return Array(6).fill("");
 
     return realTextState.map((prediction, index) => {
-        const marketTab = mTabs[Math.floor(index / 2)];
+        const marketTab = mTabs[Math.floor(index / 2)] || "Game Winner";
         const market = marketTab === "Game Winner" ? "moneyline"
             : marketTab === "Spread" ? "spread"
             : marketTab === "Total" ? "total"
@@ -1041,8 +1207,8 @@ function updatePopup() {
     const fdOdds1 = parseAmericanOdds(oddsTextState[0]);
     const fdOdds2 = parseAmericanOdds(oddsTextState[1]);
 
-    setAnimatedText(odds1, oddsTextState[0] || "Locked");
-    setAnimatedText(odds2, oddsTextState[1] || "Locked");
+    setOddsText(odds1, oddsTextState[0], 0);
+    setOddsText(odds2, oddsTextState[1], 1);
 
     if (!fdOdds1 || !fdOdds2 || !realProb1 || !realProb2) {
         ev1.innerText = "-";
@@ -1108,8 +1274,8 @@ function updatePopup() {
         const fdOdds3 = parseAmericanOdds(oddsTextState[2]);
         const fdOdds4 = parseAmericanOdds(oddsTextState[3]);
 
-        setAnimatedText(odds3, oddsTextState[2] || "Locked");
-        setAnimatedText(odds4, oddsTextState[3] || "Locked");
+        setOddsText(odds3, oddsTextState[2], 2);
+        setOddsText(odds4, oddsTextState[3], 3);
 
         if (!fdOdds3 || !fdOdds4 || !realProb3 || !realProb4) {
             ev3.innerText = "-";
@@ -1177,8 +1343,8 @@ function updatePopup() {
         const fdOdds5 = parseAmericanOdds(oddsTextState[4]);
         const fdOdds6 = parseAmericanOdds(oddsTextState[5]);
 
-        setAnimatedText(odds5, oddsTextState[4] || "Locked");
-        setAnimatedText(odds6, oddsTextState[5] || "Locked");
+        setOddsText(odds5, oddsTextState[4], 4);
+        setOddsText(odds6, oddsTextState[5], 5);
 
         if (!fdOdds5 || !fdOdds6 || !realProb5 || !realProb6) {
             ev5.innerText = "-";
@@ -1233,7 +1399,7 @@ function updatePolls() {
         : [];
 
     openPolls.forEach(poll => {
-        const [name, options, chosen, bets, status] = poll;
+        const [name, options, chosen, bets, status, odds] = poll;
 
         let isFilled = false;
         const optionsHTML = options.map((opt, i) => {
@@ -1244,6 +1410,7 @@ function updatePolls() {
             return `
                 <span class="option ${isChosen ? "chosen" : ""}">
                     <span class="option-text">${opt}</span>
+                    <span class="option-odds">${odds?.[i] || "+100"}</span>
                     ${isChosen && bet !== -1 ? `<span class="bet">${bet}</span>` : ""}
                 </span>
             `;
@@ -1774,6 +1941,9 @@ chrome.runtime.onMessage.addListener((message) => {
         }
         oddsSourceSelect.value = oddsSource;
         updateOddsSourceHeaders();
+        if (oddsSource === "fd-page") {
+            sendTeamsToFanDuel();
+        }
         loadOddsSource();
     });
 
@@ -1855,20 +2025,37 @@ function loadOddsSource() {
             return;
         }
 
-        chrome.runtime.sendMessage(
-            { type: "READ_FD_TAB", tabId: fdTabs[0].id },
-            (res) => {
-                if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
-                if (res?.text) {
-                    fdTextState = res.text;
-                }
-                fdReady = true;
-                maybeRender();
-            }
-        );
-        chrome.tabs.sendMessage(fdTabs[0].id, {
-            type: "START_OBSERVING_FD"
-        });
+        const fdTabId = fdTabs[0].id;
+        let observerError;
+        for (let attempt = 0; attempt < 5; attempt++) {
+            observerError = await new Promise((resolve) => {
+                chrome.tabs.sendMessage(fdTabId, { type: "START_OBSERVING_FD" }, () => {
+                    resolve(chrome.runtime.lastError?.message || "");
+                });
+            });
+            if (!observerError) break;
+            if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        if (observerError) {
+            console.error("Could not start FanDuel odds observation:", observerError);
+            fdReady = true;
+            maybeRender();
+            return;
+        }
+        if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
+
+        await sendTeamsToFanDuel(fdTabId);
+        if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
+
+        const response = await requestTabData("READ_FD_TAB", fdTabId);
+        if (!oddsSourceInitialized || oddsSource !== "fd-page") return;
+        if (response?.error) {
+            console.error("Could not read FanDuel odds:", response.error);
+        } else if (Array.isArray(response?.text)) {
+            fdTextState = response.text;
+        }
+        fdReady = true;
+        maybeRender();
     })();
 }
 
