@@ -1,4 +1,5 @@
 let observer = null;
+let sendOddsUpdate = null;
 let activeTeams = [];
 let ufc = false;
 let mTabs = [];
@@ -53,29 +54,62 @@ function findTotal(type, total) {
 }
 
 // ================== FIND SPREAD ==================
+function parseSpreadOutcomeLabel(label) {
+    const parts = label.split(",").map((part) => part.trim());
+    const marketName = parts[0] || "";
+    const teamAndLine = parts[1] || "";
+    if (!/(spread|puck line|run line)/i.test(marketName)) return null;
+
+    const inlineLine = teamAndLine.match(/^(.*?)\s+([+-]?\d+(?:\.\d+)?)$/);
+    const team = inlineLine ? inlineLine[1].trim() : teamAndLine;
+    const lineText = inlineLine?.[2]
+        || parts.slice(2).find((part) => /^[+-]?\d+(?:\.\d+)?$/.test(part));
+    const line = Number(lineText);
+    if (!team || !Number.isFinite(line)) return null;
+
+    return { marketName: marketName.toLowerCase(), team, line };
+}
+
 function findSpread(team, spread) {
-    let positive = false;
-    if (spread.startsWith("+")) {
-        spread = spread.slice(1);
-        positive = true;
+    const expectedLine = Number(spread);
+    if (!Number.isFinite(expectedLine)) return [];
+
+    return [...document.querySelectorAll("div[aria-label]")]
+        .filter((div) => {
+            const outcome = parseSpreadOutcomeLabel(div.getAttribute("aria-label") || "");
+            return outcome?.team === team && outcome.line === expectedLine;
+        });
+}
+
+function findSpreadOutcomes(selectedOutcome, spread) {
+    const selectedLabel = selectedOutcome?.getAttribute("aria-label") || "";
+    const selected = parseSpreadOutcomeLabel(selectedLabel);
+    const expectedLine = Number(spread);
+    if (!selected || !Number.isFinite(expectedLine)) return [];
+
+    for (let parent = selectedOutcome.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const outcomes = new Map([[selectedLabel, selectedOutcome]]);
+        parent.querySelectorAll("div[aria-label]").forEach((outcome) => {
+            const label = outcome.getAttribute("aria-label") || "";
+            const parsed = parseSpreadOutcomeLabel(label);
+            if (
+                parsed?.marketName === selected.marketName
+                && (parsed.line === expectedLine || parsed.line === -expectedLine)
+            ) {
+                outcomes.set(label, outcome);
+            }
+        });
+
+        if (outcomes.size === 2) {
+            const lines = [...outcomes.keys()]
+                .map((label) => parseSpreadOutcomeLabel(label)?.line);
+            if (lines.includes(expectedLine) && lines.includes(-expectedLine)) {
+                return Array.from(outcomes.values());
+            }
+        }
     }
 
-    return [...document.querySelectorAll(`div[aria-label*="${spread}"]`)]
-        .filter(div => {
-            const label = div.getAttribute("aria-label") || "";
-            if (label.includes(team) && !label.includes("Total")) {
-            }
-            if (positive) {
-                if (label.split(", ")[0].includes("Puck Line")) {
-                    if (label.split(", ")[0] === "Puck Line") {
-                        return label.includes(team) && !label.includes("Total") && (label.split(", ")[2] ? !label.split(", ")[2].startsWith("-") : true);
-                    }
-                    return label.includes(team) && !label.includes("Total") && (label.split(", ")[1] ? !label.split(", ")[1].split(" ")[label.split(", ")[1].split(" ").length - 1].startsWith("-") : true);    
-                }
-                return label.includes(team) && !label.includes("Total") && (label.split(", ")[0] ? !label.split(", ")[0].split(" ")[label.split(", ")[0].split(" ").length - 1].startsWith("-") : true);
-            }
-            return label.includes(team) && !label.includes("Total");
-        });
+    return [];
 }
 
 function findRFI(type) {
@@ -99,6 +133,37 @@ function findToAdvance(team) {
             const label = div.getAttribute("aria-label") || "";
             return label.split(", ")[1] === team;
         });
+}
+
+function findMarketOutcomes(selectedOutcome) {
+    const selectedLabel = selectedOutcome?.getAttribute("aria-label") || "";
+    const marketName = selectedLabel.split(",")[0].trim();
+    if (!selectedLabel || !marketName) return [selectedOutcome];
+
+    for (let parent = selectedOutcome.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const outcomesByLabel = new Map([[selectedLabel, selectedOutcome]]);
+        parent.querySelectorAll("div[aria-label]").forEach((outcome) => {
+            const label = outcome.getAttribute("aria-label") || "";
+            if (label.split(",")[0].trim() === marketName && !outcomesByLabel.has(label)) {
+                outcomesByLabel.set(label, outcome);
+            }
+        });
+
+        if (outcomesByLabel.size >= 2 && outcomesByLabel.size <= 3) {
+            return Array.from(outcomesByLabel.values());
+        }
+    }
+
+    return [selectedOutcome];
+}
+
+function getOutcomeOdds(outcome, spread) {
+    const labelOdds = outcome?.getAttribute("aria-label")
+        ?.match(/,\s*([+-]\d+(?:\.\d+)?)\s+Odds\s*$/i)?.[1];
+    const text = spread
+        ? outcome?.children[1]?.textContent?.trim() || outcome?.firstChild?.textContent?.trim() || ""
+        : outcome?.querySelector("span")?.textContent?.trim() || "";
+    return labelOdds || text.match(/[+-]\d+(?:\.\d+)?/)?.[0] || "";
 }
 
 // ================== EXTRACT TEXT ==================
@@ -174,7 +239,10 @@ function extractText() {
 
 // ================== OBSERVER ==================
 function startObserving() {
-    if (observer) return;
+    if (observer) {
+        sendOddsUpdate?.();
+        return;
+    }
 
     let lastSerialized = "";
 
@@ -191,6 +259,7 @@ function startObserving() {
         }
     };
 
+    sendOddsUpdate = sendUpdate;
     sendUpdate();
 
     observer = new MutationObserver(sendUpdate);
@@ -204,6 +273,7 @@ function startObserving() {
 function stopObserving() {
     observer?.disconnect();
     observer = null;
+    sendOddsUpdate = null;
 }
 
 // ================== MESSAGE LISTENER ==================
@@ -212,10 +282,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         activeTeams = request.teams || [];
         ufc = request.ufc || false;
         mTabs = request.mTabs || [];
+        sendOddsUpdate?.();
+        sendResponse({ success: true });
     }
 
     if (request.type === "START_OBSERVING_FD") {
         startObserving();
+        sendResponse({ success: true });
     }
 
     if (request.type === "STOP_OBSERVING_FD") {
@@ -226,10 +299,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({ text: extractText() });
     }
 
-    if (request.type === "GET_FD_ML") {
+    if (request.type === "GET_FD_ODDS") {
         const team = request.teamName?.trim();
-        if (!team) {
-            sendResponse({ text: "" });
+        const market = request.market;
+        if (!team || !["spread", "moneyline"].includes(market)) {
+            sendResponse({ text: "", market: market || "", error: "Invalid team or odds market" });
+            return;
+        }
+        if (market === "spread" && !request.spread) {
+            sendResponse({ text: "", market, error: "Missing spread line" });
             return;
         }
 
@@ -237,16 +315,32 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             ? request.teamNames
             : [team];
         for (const fullname of mappedTeams) {
-            const odds = findMoneyline(fullname);
-            const fdText = odds[0]?.querySelector("span")?.textContent?.trim() || "";
-            console.log(fdText, fullname);
-            if (fdText) {
-                sendResponse({ text: fdText });
+            const selectedOutcome = market === "spread"
+                ? findSpread(fullname, request.spread)[0]
+                : findMoneyline(fullname)[0];
+            if (!selectedOutcome) continue;
+
+            const outcomes = market === "spread"
+                ? findSpreadOutcomes(selectedOutcome, request.spread)
+                : findMarketOutcomes(selectedOutcome);
+            if (market === "spread" && outcomes.length !== 2) {
+                console.warn("Could not find both FanDuel spread outcomes:", {
+                    team: fullname,
+                    spread: request.spread
+                });
+                continue;
+            }
+
+            const fdOdds = outcomes
+                .map((outcome) => getOutcomeOdds(outcome, market === "spread"));
+            console.log(fdOdds, fullname);
+            if (market === "spread" ? fdOdds.length === 2 && fdOdds.every(Boolean) : fdOdds[0]) {
+                sendResponse({ text: fdOdds, market });
                 return;
             }
         }
 
-        sendResponse({ text: "" });
+        sendResponse({ text: "", market });
     } 
 
     return true;
