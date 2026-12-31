@@ -192,6 +192,43 @@ table {
     font-size: 13px;
 }
 
+.dotd-input {
+    width: 100%;
+    min-width: 58px;
+    padding: 5px 3px;
+    border: 1px solid var(--border);
+    text-align: center;
+    font-size: 12px;
+}
+
+.dotd-best-ev {
+    color: var(--green);
+    background: rgba(59, 214, 113, 0.12);
+    font-weight: 600;
+}
+
+.dotd-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+}
+
+.dotd-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.dotd-controls label {
+    white-space: nowrap;
+}
+
+.dotd-controls select {
+    width: auto;
+    flex: 1;
+}
+
 th, td {
     padding: 14px 10px;
 }
@@ -367,8 +404,11 @@ td:first-child {
 
 /* Poll option pills */
 .poll-options .option {
-    display: inline-block;
+    display: flex;
     flex: 1;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     text-align: left;
     background: rgba(255,255,255,0.08);
     color: var(--text);
@@ -377,6 +417,11 @@ td:first-child {
     font-size: 12px;
     cursor: default;
     transition: background 0.2s, color 0.2s;
+}
+
+.option-odds {
+    flex-shrink: 0;
+    font-weight: 600;
 }
 
 .option.chosen {
