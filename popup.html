@@ -367,15 +367,25 @@
                             </div>
                         </section>
                         <section id="dotd" class="view3" data-calculator="dotd">
-                            <button id="dotd-calculate-btn" class="psp-btn">Calculate</button>
+                            <div class="dotd-controls">
+                                <button id="dotd-calculate-btn" class="psp-btn">Calculate</button>
+                                <label for="dotd-sort">Sort:</label>
+                                <select id="dotd-sort">
+                                    <option value="original">Original order</option>
+                                    <option value="selected-desc">Selected (most to fewest)</option>
+                                    <option value="selected-asc">Selected (fewest to most)</option>
+                                    <option value="ev-desc">EV (highest to lowest)</option>
+                                    <option value="ev-asc">EV (lowest to highest)</option>
+                                </select>
+                            </div>
                             <div id="dotd-warning"></div>
                             <table id="dotd-table">
                                 <thead>
                                     <tr>
                                         <th>Team</th>
                                         <th>Real Odds</th>
-                                        <th>People</th>
-                                        <th>FD Odds</th>
+                                        <th>Selected</th>
+                                        <th>FD Fair Odds</th>
                                         <th>EV</th>
                                     </tr>
                                 </thead>
